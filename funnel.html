@@ -20,7 +20,8 @@ table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:6px 8px;
 </style></head><body><div class="w">
 <h1>Close the Deal: Funnel</h1>
 <p class="mut small">Private dashboard. Your data never leaves this page: the file you pick is read in your browser only. In Google Sheets open the <b>Events</b> sheet, then File → Download → Comma-separated values (.csv), and choose it here.</p>
-<div class="card"><div class="row"><input type="file" id="file" accept=".csv,text/csv,text/plain"><button class="alt" id="demo">Show demo (fake data)</button></div>
+<div class="card"><div class="row"><input type="password" id="tok" placeholder="Admin token" style="padding:9px;border:1px solid #cdd3df;border-radius:10px"><button id="site">Load from site (live)</button></div><p class="tiny mut" style="margin:6px 0 10px">Reads the events saved in your own Cloudflare database. The token is the ADMIN_TOKEN you set in Cloudflare. It is kept in this browser only.</p>
+<div class="row"><input type="file" id="file" accept=".csv,text/csv,text/plain"><button class="alt" id="demo">Show demo (fake data)</button></div>
 <p class="tiny mut" style="margin:8px 0 0">Or paste CSV text:</p><textarea id="paste" placeholder="Paste CSV rows here, including the header row"></textarea><button id="go" class="alt" style="margin-top:6px">Use pasted text</button>
 <div id="map" class="small" style="margin-top:10px"></div></div>
 <div id="out"></div></div>
@@ -76,6 +77,8 @@ function run(){
   h+=`<div class="card"><h2>Snapshot to copy</h2><pre id="snap">${esc(txt)}</pre><button id="copy" class="alt">Copy</button></div>`;
   $('out').innerHTML=h;$('copy').onclick=()=>{navigator.clipboard?.writeText(txt);$('copy').textContent='Copied'};
 }
+$('tok').value=(()=>{try{return localStorage.getItem('hdi_admt')||''}catch{return ''}})();
+$('site').onclick=async()=>{const t=$('tok').value.trim();if(!t)return;try{localStorage.setItem('hdi_admt',t)}catch{}try{const r=await fetch('/api/e?token='+encodeURIComponent(t));if(!r.ok){$('out').innerHTML='<div class="card warn">'+(r.status==403?'Wrong token.':'The site database is not switched on yet (needs the DB binding and ADMIN_TOKEN).')+'</div>';return}isDemo=false;load(await r.text())}catch{$('out').innerHTML='<div class="card warn">Could not reach the site.</div>'}};
 $('file').onchange=e=>{const f=e.target.files[0];if(!f)return;isDemo=false;const r=new FileReader();r.onload=()=>load(r.result);r.readAsText(f)};
 $('go').onclick=()=>{isDemo=false;load($('paste').value)};
 $('demo').onclick=()=>{

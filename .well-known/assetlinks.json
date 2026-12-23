@@ -1,0 +1,14 @@
+[
+  {
+    "relation": [
+      "delegate_permission/common.handle_all_urls"
+    ],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "com.habibdigital.closethedeal",
+      "sha256_cert_fingerprints": [
+        "47:F4:D0:04:D5:2F:4D:A9:B5:08:01:AC:F9:34:95:7A:54:79:B7:AD:28:0A:7B:6E:47:40:89:08:4C:25:6C:D6"
+      ]
+    }
+  }
+]
