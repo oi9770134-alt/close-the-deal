@@ -67,7 +67,7 @@ footer{padding:26px 0 40px;color:var(--mut);font-size:.9rem}
 <footer><div class="w">© Habib Digital Institute</div></footer>
 <script>
 (function(){try{
-var HOOK="https://hook.eu1.make.com/7rr8t45ttwybksqqnrn7ngh2ntecxabc",q=new URLSearchParams(location.search),ls=localStorage,ss=sessionStorage;
+var q=new URLSearchParams(location.search),ls=localStorage,ss=sessionStorage;
 var vid=ls.getItem('hdi_vid');if(!vid){vid=Math.random().toString(36).slice(2,8)+Date.now().toString(36).slice(-4);ls.setItem('hdi_vid',vid)}
 var ref='';try{ref=document.referrer?new URL(document.referrer).hostname.replace(/^www\./,''):''}catch(e){}if(ref===location.hostname)ref='';
 var src=(q.get('src')||q.get('utm_source')||ref||'direct').toLowerCase().replace(/[^a-z0-9._-]/g,'').slice(0,30)||'direct';
@@ -75,7 +75,7 @@ var inv=(q.get('ref')||'').toUpperCase().replace(/[^A-Z0-9]/g,'').slice(0,8),cmp
 if(inv&&!ls.getItem('hdi_inv'))ls.setItem('hdi_inv',inv);
 var go='/?src='+encodeURIComponent(src)+'&via=landing'+(inv?'&ref='+inv:'')+(cmp?'&utm_campaign='+encodeURIComponent(cmp):'');
 document.querySelectorAll('a.play').forEach(function(a){a.href=go});
-if(HOOK&&!ss.getItem('hdi_lv')){ss.setItem('hdi_lv','1');var m='vid='+vid+';src='+src+(inv?';inv='+inv:'')+(cmp?';cmp='+cmp:'');
-fetch(HOOK,{method:'POST',mode:'no-cors',keepalive:true,body:new URLSearchParams({event:'landing_view',at:new Date().toISOString(),site:location.hostname,reason:m})}).catch(function(){})}
+if(!ss.getItem('hdi_lv')){ss.setItem('hdi_lv','1');var m='vid='+vid+';src='+src+(inv?';inv='+inv:'')+(cmp?';cmp='+cmp:'');
+fetch('/api/e',{method:'POST',headers:{'content-type':'text/plain'},keepalive:true,body:JSON.stringify({event:'landing_view',at:new Date().toISOString(),site:location.hostname,reason:m})}).catch(function(){})}
 }catch(e){}})();
 </script></body></html>

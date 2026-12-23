@@ -6,12 +6,20 @@
 //   POST /api/cloud { op: "push",   token, snapshot }
 //   POST /api/cloud { op: "pull",   token }
 //   POST /api/cloud { op: "logout", token }
-//   GET  /api/cloud -> health check (never leaks user data)
+//   POST /api/cloud { op: "reset_request", email }          (sends 6-digit email reset code via Resend or Brevo)
+//   POST /api/cloud { op: "reset_confirm", email, code, password } (verifies code, resets password, signs user in)
+//   GET  /api/cloud -> health check (never leaks user data or secrets)
+//
+// Optional environment variables for "Forgot password / Email code" reset:
+//   RESEND_API_KEY  (or BREVO_API_KEY)
+//   EMAIL_FROM      (e.g. "Close the Deal <noreply@yourdomain.com>")
 //
 // Security:
 // - Passwords salted (16 bytes) and hashed with PBKDF2-SHA256 (100,000 iterations) via Web Crypto API.
 // - Session tokens are 32 cryptographically random bytes; only SHA-256(token) is stored in D1.
-// - Strict body size caps protect Worker memory & fit inside D1's 2 MB per-row limit.
+// - Reset codes are 6 cryptographically random digits, salted + SHA-256 hashed, 15-min TTL, max 5 attempts.
+// - Lightweight per-isolate rate limiting + D1 cooldown protect against bursts at 100k+ user scale.
+// - Strict body size caps protect Worker memory & keep D1 rows lean.
 // - Constant-time digest comparisons prevent timing attacks.
 
 const JSON_HEADERS = {
@@ -22,10 +30,13 @@ const JSON_HEADERS = {
 const J = (obj, status = 200) =>
   new Response(JSON.stringify(obj), { status, headers: JSON_HEADERS });
 
-const MAX_BODY_BYTES = 1_900_000;      // ~1.9 MB hard cap before JSON.parse
-const MAX_SNAPSHOT_CHARS = 1_650_000;  // safely under D1's 2 MB single-value limit
+const MAX_BODY_BYTES = 950_000;        // lean hard cap before JSON.parse
+const MAX_SNAPSHOT_CHARS = 750_000;    // keeps D1 fast & fits 100k+ active users cleanly
 const PBKDF2_ITERS = 100_000;
 const SESSION_TTL_MS = 180 * 86_400_000; // 180 days so returning players stay signed in
+const RESET_TTL_MS = 15 * 60_000;        // 15 minutes
+const RESET_COOLDOWN_MS = 60_000;        // 60s between reset emails per account
+const RESET_MAX_ATTEMPTS = 5;
 const EMAIL_RE = /^[^@\s]{1,64}@[^@\s]{1,190}\.[^@\s]{2,24}$/;
 
 const SCHEMA = [
@@ -45,8 +56,17 @@ const SCHEMA = [
     created_at INTEGER NOT NULL,
     expires_at INTEGER NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS ctd_reset_codes (
+    email TEXT PRIMARY KEY,
+    code_salt TEXT NOT NULL,
+    code_hash TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+  )`,
   `CREATE INDEX IF NOT EXISTS idx_ctd_sessions_email ON ctd_sessions(email)`,
   `CREATE INDEX IF NOT EXISTS idx_ctd_sessions_exp ON ctd_sessions(expires_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_ctd_reset_exp ON ctd_reset_codes(expires_at)`,
 ];
 
 let schemaReady = false;
@@ -56,6 +76,25 @@ async function init(db) {
     await db.prepare(sql).run();
   }
   schemaReady = true;
+}
+
+// Lightweight per-isolate rate limiter (zero extra D1 writes during spikes).
+const rateBuckets = new Map();
+function allowRate(key, limit, windowMs) {
+  const now = Date.now();
+  if (rateBuckets.size > 5000) {
+    for (const [k, v] of rateBuckets) {
+      if (v.reset <= now) rateBuckets.delete(k);
+    }
+    if (rateBuckets.size > 5000) rateBuckets.clear();
+  }
+  let entry = rateBuckets.get(key);
+  if (!entry || entry.reset <= now) {
+    entry = { count: 0, reset: now + windowMs };
+    rateBuckets.set(key, entry);
+  }
+  entry.count += 1;
+  return entry.count <= limit;
 }
 
 function bytesToHex(bytes) {
@@ -105,6 +144,74 @@ async function hashPassword(password, saltBytes, iters = PBKDF2_ITERS) {
   return new Uint8Array(bits);
 }
 
+function randomSixDigitCode() {
+  // Rejection sampling avoids modulo bias across 000000-999999
+  const buf = new Uint32Array(1);
+  let num;
+  do {
+    crypto.getRandomValues(buf);
+    num = buf[0];
+  } while (num >= 4_294_000_000);
+  return String(num % 1_000_000).padStart(6, '0');
+}
+
+function emailConfigured(env) {
+  return Boolean(env && (env.RESEND_API_KEY || env.BREVO_API_KEY));
+}
+
+async function sendResetEmail(env, toEmail, name, code) {
+  const fromRaw = String(env.EMAIL_FROM || 'Close the Deal <onboarding@resend.dev>').trim();
+  const safeName = String(name || 'Player').replace(/[<>\r\n]/g, '').slice(0, 60);
+  const subject = `Your Close the Deal reset code: ${code}`;
+  const text = [
+    `Hi ${safeName},`,
+    '',
+    `Use this 6-digit code to reset your Close the Deal password and get back into your saved games from any phone:`,
+    '',
+    `    ${code}`,
+    '',
+    `This code expires in 15 minutes.`,
+    `If you did not ask for this code, you can ignore this email.`,
+    '',
+    `— Close the Deal (Habib Digital Institute)`,
+  ].join('\n');
+
+  if (env.RESEND_API_KEY) {
+    const res = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${env.RESEND_API_KEY}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ from: fromRaw, to: [toEmail], subject, text }),
+    });
+    return res.ok;
+  }
+
+  if (env.BREVO_API_KEY) {
+    const m = fromRaw.match(/^(.*)<([^>]+)>$/);
+    const sender = m
+      ? { name: m[1].trim().replace(/^"|"$/g, '') || 'Close the Deal', email: m[2].trim() }
+      : { name: 'Close the Deal', email: fromRaw };
+    const res = await fetch('https://api.brevo.com/v3/smtp/email', {
+      method: 'POST',
+      headers: {
+        'api-key': env.BREVO_API_KEY,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        sender,
+        to: [{ email: toEmail, name: safeName }],
+        subject,
+        textContent: text,
+      }),
+    });
+    return res.ok;
+  }
+
+  return false;
+}
+
 async function createSession(db, email) {
   const rawTokenBytes = crypto.getRandomValues(new Uint8Array(32));
   const token = bytesToHex(rawTokenBytes);
@@ -114,23 +221,57 @@ async function createSession(db, email) {
     .prepare('INSERT INTO ctd_sessions (token_hash, email, created_at, expires_at) VALUES (?, ?, ?, ?)')
     .bind(tokenHash, email, now, now + SESSION_TTL_MS)
     .run();
-  // Lightweight occasional cleanup of expired sessions so the table stays lean at scale
-  if (rawTokenBytes[0] === 0) {
-    await db
-      .prepare('DELETE FROM ctd_sessions WHERE expires_at < ?')
-      .bind(now)
-      .run()
-      .catch(() => {});
+  // Lightweight occasional cleanup of expired sessions & reset codes so tables stay lean at scale
+  if (rawTokenBytes[0] < 3) {
+    await db.prepare('DELETE FROM ctd_sessions WHERE expires_at < ?').bind(now).run().catch(() => {});
+    await db.prepare('DELETE FROM ctd_reset_codes WHERE expires_at < ?').bind(now).run().catch(() => {});
   }
   return token;
 }
 
-function sanitizeSnapshot(raw) {
+function compactSnapshot(raw) {
   if (raw == null) return null;
   if (typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const out = {
+    v: 1,
+    profile: raw.profile && typeof raw.profile === 'object' ? raw.profile : null,
+    profileAt: Number(raw.profileAt) || 0,
+    sessions: {},
+    reports: Array.isArray(raw.reports) ? raw.reports.slice(0, 25) : [],
+  };
+  const srcSessions = raw.sessions && typeof raw.sessions === 'object' && !Array.isArray(raw.sessions)
+    ? Object.entries(raw.sessions)
+    : [];
+  // Keep all active (unended) sessions plus the 10 most recent ended sessions
+  const active = [];
+  const ended = [];
+  for (const [id, sess] of srcSessions) {
+    if (!sess || typeof sess !== 'object') continue;
+    const clean = { ...sess };
+    delete clean._out;
+    if (clean.ended) ended.push([id, clean]);
+    else active.push([id, clean]);
+  }
+  ended.sort((a, b) => (Number(b[1]._t) || 0) - (Number(a[1]._t) || 0));
+  for (const [id, clean] of active.concat(ended.slice(0, 10))) {
+    out.sessions[id] = clean;
+  }
   let str;
   try {
-    str = JSON.stringify(raw);
+    str = JSON.stringify(out);
+    if (str.length > MAX_SNAPSHOT_CHARS) {
+      // Trim ended sessions further, then reports, to stay comfortably inside D1 limits
+      const endedIds = ended.map(([id]) => id).reverse();
+      for (const id of endedIds) {
+        if (str.length <= MAX_SNAPSHOT_CHARS) break;
+        delete out.sessions[id];
+        str = JSON.stringify(out);
+      }
+      while (str.length > MAX_SNAPSHOT_CHARS && out.reports.length > 5) {
+        out.reports.pop();
+        str = JSON.stringify(out);
+      }
+    }
   } catch {
     return null;
   }
@@ -150,13 +291,19 @@ function parseSnapshot(str) {
 }
 
 export async function onRequestGet({ env }) {
-  return J({ ok: true, configured: Boolean(env && env.DB) });
+  return J({
+    ok: true,
+    configured: Boolean(env && env.DB),
+    emailReset: emailConfigured(env),
+  });
 }
 
 export async function onRequestPost({ request, env }) {
   if (!env || !env.DB) {
     return J({ error: 'not_configured', message: 'Cloud backup database is not configured yet.' }, 503);
   }
+
+  const ip = request.headers.get('cf-connecting-ip') || 'anon';
 
   let body;
   try {
@@ -173,6 +320,12 @@ export async function onRequestPost({ request, env }) {
   }
 
   const op = String(body.op || '').toLowerCase();
+  const isAuthOp = op === 'signup' || op === 'login' || op === 'reset_request' || op === 'reset_confirm';
+  const rateLimit = isAuthOp ? 30 : 120;
+  if (!allowRate(`${ip}:${isAuthOp ? 'auth' : 'sync'}`, rateLimit, 60_000)) {
+    return J({ error: 'rate_limited', message: 'Too many requests. Please wait a minute and try again.' }, 429);
+  }
+
   const db = env.DB;
 
   try {
@@ -189,7 +342,7 @@ export async function onRequestPost({ request, env }) {
         return J({ error: 'weak_password', message: 'Your password needs at least 8 characters.' }, 400);
       }
 
-      const snap = sanitizeSnapshot(body.snapshot);
+      const snap = compactSnapshot(body.snapshot);
       if (snap && snap.tooBig) {
         return J({ error: 'too_big', message: 'Save data is too large to back up.' }, 413);
       }
@@ -211,7 +364,6 @@ export async function onRequestPost({ request, env }) {
           .bind(email, name, bytesToHex(salt), bytesToHex(hash), PBKDF2_ITERS, snap, now, now)
           .run();
       } catch (err) {
-        // Race-condition safety when two simultaneous signups use the same email
         if (/UNIQUE/i.test(String(err && err.message))) {
           return J({ error: 'exists', message: 'An account with this email already exists. Sign in instead.' }, 409);
         }
@@ -257,6 +409,113 @@ export async function onRequestPost({ request, env }) {
       });
     }
 
+    if (op === 'reset_request') {
+      if (!emailConfigured(env)) {
+        return J(
+          {
+            error: 'email_not_configured',
+            message: 'Email reset codes are not turned on yet. Contact support on WhatsApp if you cannot access your account.',
+          },
+          503
+        );
+      }
+
+      const email = String(body.email || '').trim().toLowerCase();
+      if (!EMAIL_RE.test(email)) {
+        return J({ error: 'bad_email', message: 'Please enter a valid email address.' }, 400);
+      }
+
+      if (!allowRate(`reset:${email}`, 5, 3_600_000)) {
+        return J({ error: 'rate_limited', message: 'Too many reset codes requested. Please try again later.' }, 429);
+      }
+
+      const acct = await db.prepare('SELECT email, name FROM ctd_accounts WHERE email = ?').bind(email).first();
+      // Always respond with ok:true for unknown emails so attackers cannot enumerate player accounts
+      if (!acct) {
+        return J({ ok: true, message: 'If an account exists for that email, we have sent a 6-digit code.' });
+      }
+
+      const now = Date.now();
+      const prev = await db.prepare('SELECT created_at FROM ctd_reset_codes WHERE email = ?').bind(email).first();
+      if (prev && now - prev.created_at < RESET_COOLDOWN_MS) {
+        return J({ error: 'cooldown', message: 'Please wait a minute before asking for another code.' }, 429);
+      }
+
+      const code = randomSixDigitCode();
+      const salt = bytesToHex(crypto.getRandomValues(new Uint8Array(16)));
+      const codeHash = await sha256Hex(`${salt}:${code}`);
+
+      await db
+        .prepare(
+          'INSERT INTO ctd_reset_codes (email, code_salt, code_hash, attempts, created_at, expires_at) VALUES (?, ?, ?, 0, ?, ?) ON CONFLICT(email) DO UPDATE SET code_salt = excluded.code_salt, code_hash = excluded.code_hash, attempts = 0, created_at = excluded.created_at, expires_at = excluded.expires_at'
+        )
+        .bind(email, salt, codeHash, now, now + RESET_TTL_MS)
+        .run();
+
+      const sent = await sendResetEmail(env, acct.email, acct.name, code);
+      if (!sent) {
+        return J({ error: 'email_failed', message: 'Could not send the reset email right now. Please try again shortly.' }, 502);
+      }
+
+      return J({ ok: true, message: 'If an account exists for that email, we have sent a 6-digit code.' });
+    }
+
+    if (op === 'reset_confirm') {
+      const email = String(body.email || '').trim().toLowerCase();
+      const code = String(body.code || '').replace(/\s+/g, '');
+      const password = String(body.password || '');
+
+      if (!EMAIL_RE.test(email)) return J({ error: 'bad_email', message: 'Please enter a valid email address.' }, 400);
+      if (!/^\d{6}$/.test(code)) return J({ error: 'bad_code', message: 'Enter the 6-digit code from your email.' }, 400);
+      if (password.length < 8 || password.length > 200) {
+        return J({ error: 'weak_password', message: 'Your new password needs at least 8 characters.' }, 400);
+      }
+
+      const now = Date.now();
+      const rec = await db
+        .prepare('SELECT email, code_salt, code_hash, attempts, expires_at FROM ctd_reset_codes WHERE email = ?')
+        .bind(email)
+        .first();
+
+      if (!rec || rec.expires_at < now || rec.attempts >= RESET_MAX_ATTEMPTS) {
+        if (rec) await db.prepare('DELETE FROM ctd_reset_codes WHERE email = ?').bind(email).run().catch(() => {});
+        return J({ error: 'code_expired', message: 'That code expired or is no longer valid. Request a new code.' }, 400);
+      }
+
+      const actualHash = hexToBytes(await sha256Hex(`${rec.code_salt}:${code}`));
+      const expectedHash = hexToBytes(rec.code_hash);
+      if (!timingSafeEqual(actualHash, expectedHash)) {
+        await db.prepare('UPDATE ctd_reset_codes SET attempts = attempts + 1 WHERE email = ?').bind(email).run().catch(() => {});
+        return J({ error: 'bad_code', message: 'That 6-digit code is incorrect. Check your email and try again.' }, 400);
+      }
+
+      const acct = await db
+        .prepare('SELECT email, name, snapshot FROM ctd_accounts WHERE email = ?')
+        .bind(email)
+        .first();
+      if (!acct) {
+        await db.prepare('DELETE FROM ctd_reset_codes WHERE email = ?').bind(email).run().catch(() => {});
+        return J({ error: 'not_found', message: 'Account not found.' }, 404);
+      }
+
+      const newSalt = crypto.getRandomValues(new Uint8Array(16));
+      const newHash = await hashPassword(password, newSalt, PBKDF2_ITERS);
+      await db
+        .prepare('UPDATE ctd_accounts SET pw_salt = ?, pw_hash = ?, pw_iters = ?, updated_at = ? WHERE email = ?')
+        .bind(bytesToHex(newSalt), bytesToHex(newHash), PBKDF2_ITERS, now, email)
+        .run();
+      await db.prepare('DELETE FROM ctd_reset_codes WHERE email = ?').bind(email).run().catch(() => {});
+      await db.prepare('DELETE FROM ctd_sessions WHERE email = ?').bind(email).run().catch(() => {});
+
+      const token = await createSession(db, acct.email);
+      return J({
+        token,
+        name: acct.name,
+        email: acct.email,
+        snapshot: parseSnapshot(acct.snapshot),
+      });
+    }
+
     if (op === 'push') {
       const token = String(body.token || '');
       if (!/^[a-f0-9]{64}$/i.test(token)) {
@@ -276,7 +535,7 @@ export async function onRequestPost({ request, env }) {
         return J({ error: 'unauthorized' }, 401);
       }
 
-      const snap = sanitizeSnapshot(body.snapshot);
+      const snap = compactSnapshot(body.snapshot);
       if (snap && snap.tooBig) {
         return J({ error: 'too_big', message: 'Save data is too large to back up.' }, 413);
       }
@@ -304,6 +563,9 @@ export async function onRequestPost({ request, env }) {
         .bind(tokenHash)
         .first();
       if (!sess || sess.expires_at < now) {
+        if (sess) {
+          await db.prepare('DELETE FROM ctd_sessions WHERE token_hash = ?').bind(tokenHash).run().catch(() => {});
+        }
         return J({ error: 'unauthorized' }, 401);
       }
       const acct = await db

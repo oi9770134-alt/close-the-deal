@@ -9,8 +9,24 @@ async function init(db) { if (ready) return; await db.prepare(SQL).run(); await 
 const same = (a, b) => { if (a.length !== b.length) return false; let d = 0; for (let i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i); return d === 0; };
 const q = (v) => { v = v == null ? '' : String(v); if (/^[=+\-@]/.test(v)) v = "'" + v; return /[",\n\r]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; };
 
+// Lightweight per-isolate rate limiter to protect D1 from runaway loops or bot floods.
+const buckets = new Map();
+function allow(ip, limit = 60, windowMs = 60_000) {
+  const now = Date.now();
+  if (buckets.size > 5000) {
+    for (const [k, v] of buckets) { if (v.reset <= now) buckets.delete(k); }
+    if (buckets.size > 5000) buckets.clear();
+  }
+  let e = buckets.get(ip);
+  if (!e || e.reset <= now) { e = { count: 0, reset: now + windowMs }; buckets.set(ip, e); }
+  e.count += 1;
+  return e.count <= limit;
+}
+
 export async function onRequestPost({ request, env }) {
   if (!env.DB) return J({ error: 'not_configured' }, 503);
+  const ip = request.headers.get('cf-connecting-ip') || 'anon';
+  if (!allow(ip, 90, 60_000)) return J({ error: 'rate_limited' }, 429);
   let b; try { const t = await request.text(); if (t.length > 4000) return J({ error: 'too_big' }, 413); b = t.trim().startsWith('{') ? JSON.parse(t) : Object.fromEntries(new URLSearchParams(t)); } catch { return J({ error: 'bad_request' }, 400); }
   const ev = String(b.event || '').slice(0, 40);
   if (!/^[a-z0-9_]+$/i.test(ev)) return J({ error: 'bad_event' }, 400);

@@ -1,7 +1,7 @@
 // Close the Deal Service Worker v2
 // Enables instant repeat loads, full offline shell (including 3D scene),
 // clean bypass for API/auth/APK traffic, and automatic cache updates.
-const CACHE = 'ctd-shell-v3';
+const CACHE = 'ctd-shell-v4';
 const PRECACHE = [
   '/',
   '/offline',
